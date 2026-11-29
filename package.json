@@ -1,6 +1,6 @@
 {
   "name": "marco-harness",
-  "version": "0.4.1",
+  "version": "0.5.0",
   "description": "Model-Agnostic Runtime for Controlled Orchestration — a small, readable AI agent harness.",
   "type": "module",
   "main": "./dist/index.js",
