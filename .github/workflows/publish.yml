@@ -56,8 +56,14 @@ jobs:
           # GitHub registry doesn't accept --provenance — the primary publish
           # already signed it on npmjs. Publish the same artifact under the
           # scoped name with token auth.
-          echo "//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}" >> ~/.npmrc
-          npm publish --registry=https://npm.pkg.github.com --access public
+          #
+          # Auth goes in a dedicated --userconfig file, NOT ~/.npmrc: setup-node
+          # exports NPM_CONFIG_USERCONFIG (its own $RUNNER_TEMP/.npmrc), and npm
+          # reads that file instead of ~/.npmrc, so the appended token was
+          # ignored and the publish failed with ENEEDAUTH. The file holds only
+          # the ${NODE_AUTH_TOKEN} reference; npm expands it from the env.
+          printf '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n' > "$RUNNER_TEMP/gpr.npmrc"
+          npm publish --userconfig "$RUNNER_TEMP/gpr.npmrc" --registry=https://npm.pkg.github.com --access public
 
       # Auto-generate a GitHub Release for this tag so the repo's
       # /releases page reflects the publish history.
