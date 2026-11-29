@@ -54,6 +54,15 @@ const result = await harness.run({ kind: 'user_message', text: 'say hello' })
 console.log(result.finalMessage?.text)
 ```
 
+## Prompt caching
+
+An agent loop re-sends the same system prompt, tool definitions and growing history on every model call, so the providers help the upstream cache that prefix:
+
+- `AnthropicProvider` marks the end of the system prompt (which also covers the tools) and the last non-volatile message with `cache_control`. Pass `promptCache: false` to opt out.
+- `OpenAICompatibleProvider` does the same for `anthropic/*` model ids (Claude through OpenRouter); every other upstream caches implicitly. Configure with `promptCache: { explicitBreakpoints, sessionId }`; `sessionId` is sent as `x-session-id` so OpenRouter keeps a conversation on one upstream provider.
+- A `UserMessage` with `volatile: true` (a clock line, per-turn context) is appended last and never carries a breakpoint, so it cannot invalidate the cached prefix.
+- `Usage.inputTokens` is always the whole prompt; `cacheReadTokens` / `cacheCreationTokens` are the cached subsets when the upstream reports them.
+
 ## The architecture in 90 seconds
 
 MARCO models an agent as a **loop inside a harness**.
