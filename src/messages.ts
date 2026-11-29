@@ -3,8 +3,18 @@
 export type StopReason = 'end_turn' | 'tool_use' | 'max_tokens' | 'safety' | 'error'
 
 export type Usage = {
+  /** Total prompt tokens for the call, INCLUDING tokens served from or written
+   *  to the provider's prompt cache. (Anthropic reports these separately; the
+   *  provider adds them back so this is always the prompt size.) */
   inputTokens: number
   outputTokens: number
+  /** Subset of `inputTokens` read from the provider's prompt cache (billed at
+   *  the cache-read rate). Omitted when the provider reports no cache data. */
+  cacheReadTokens?: number
+  /** Subset of `inputTokens` written to the prompt cache on this call (billed
+   *  at the cache-write rate where the provider charges for writes). Omitted
+   *  when the provider reports no cache data. */
+  cacheCreationTokens?: number
 }
 
 export type ToolCall = {
@@ -71,6 +81,12 @@ export type UserMessage = {
   // transcript-facing fallback. Absent (the common case) means
   // text-only.
   content?: UserMessageContentPart[]
+  /** Send-time-only content that changes on every request (a clock line, a
+   *  per-turn context note). Providers that place prompt-cache breakpoints
+   *  keep them OFF volatile messages: the breakpoint goes on the last
+   *  non-volatile message so the cached prefix stays byte-stable. Callers set
+   *  it when they append such a message at send time. */
+  volatile?: boolean
   meta?: MessageMeta
 }
 

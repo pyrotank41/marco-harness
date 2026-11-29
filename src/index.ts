@@ -41,5 +41,5 @@ export type {
 } from './messages.js'
 
 export { MockProvider } from './providers/mock.js'
-export { AnthropicProvider, type AnthropicProviderOptions } from './providers/anthropic.js'
-export { OpenAICompatibleProvider, type OpenAICompatibleProviderOptions } from './providers/openai-compatible.js'
+export { AnthropicProvider, type AnthropicProviderOptions, type AnthropicSystemBlock } from './providers/anthropic.js'
+export { OpenAICompatibleProvider, type OpenAICompatibleProviderOptions, type OpenAICompatiblePromptCacheOptions } from './providers/openai-compatible.js'

@@ -17,6 +17,15 @@
 // Usage: requires `stream_options: { include_usage: true }` so the final
 // chunk carries prompt_tokens + completion_tokens. Most OpenAI-compatible
 // providers honor this; OpenAI itself, OpenRouter, Together, Groq, all do.
+//
+// Prompt caching. Most upstreams cache the request prefix implicitly (OpenAI,
+// DeepSeek, Z.ai/GLM, Gemini 2.5, Grok, Moonshot) and report it in
+// `usage.prompt_tokens_details.cached_tokens` — we surface that as
+// `usage.cacheReadTokens`. Anthropic models (reached through OpenRouter as
+// `anthropic/*`) cache nothing unless the request carries `cache_control`
+// breakpoints, so for those we mark the end of the system prompt (which also
+// covers the tool definitions that precede it) and the last non-volatile
+// message. https://openrouter.ai/docs/features/prompt-caching
 
 import type { ChunkEvent, ModelConfig, ModelProvider, StreamOptions, ToolSpec } from '../provider.js'
 import type { Message, StopReason, ToolCall, UserMessageContentPart } from '../messages.js'
@@ -30,7 +39,26 @@ export type OpenAICompatibleProviderOptions = {
   headers?: Record<string, string>
   // Override fetch for testing or custom transports.
   fetch?: typeof globalThis.fetch
+  // Prompt-cache hints; see the file header.
+  promptCache?: OpenAICompatiblePromptCacheOptions
 }
+
+export type OpenAICompatiblePromptCacheOptions = {
+  // Mark `cache_control: { type: 'ephemeral' }` breakpoints on the system
+  // prompt and the last non-volatile message. `true` always, `false` never, a
+  // function decides per model id. Default: models whose id starts with
+  // `anthropic/` (OpenRouter's Claude slugs) — the only family that needs them.
+  explicitBreakpoints?: boolean | ((model: string) => boolean)
+  // Stable per-conversation id, sent as the `x-session-id` header. OpenRouter
+  // pins a session to one upstream provider so its prompt cache stays warm
+  // (sticky routing otherwise starts only after the first observed cache hit).
+  // A header, not a body field, so servers that reject unknown body params
+  // are unaffected. Truncated to OpenRouter's 256-character limit.
+  sessionId?: string
+}
+
+type CacheControl = { type: 'ephemeral' }
+const EPHEMERAL: CacheControl = { type: 'ephemeral' }
 
 const DEFAULT_BASE_URL = 'https://api.openai.com/v1'
 
@@ -39,18 +67,24 @@ export class OpenAICompatibleProvider implements ModelProvider {
   private readonly baseURL: string
   private readonly headers: Record<string, string>
   private readonly fetchImpl: typeof globalThis.fetch
+  private readonly promptCache: OpenAICompatiblePromptCacheOptions
 
   constructor(opts: OpenAICompatibleProviderOptions = {}) {
     this.apiKey = opts.apiKey ?? process.env.OPENAI_API_KEY ?? ''
     this.baseURL = (opts.baseURL ?? DEFAULT_BASE_URL).replace(/\/+$/, '')
     this.headers = opts.headers ?? {}
+    this.promptCache = opts.promptCache ?? {}
     const f = opts.fetch ?? globalThis.fetch
     if (!f) throw new Error('OpenAICompatibleProvider: no fetch available')
     this.fetchImpl = f
   }
 
   async *stream(messages: Message[], tools: ToolSpec[], config: ModelConfig, options?: StreamOptions): AsyncIterable<ChunkEvent> {
-    const apiMessages = toOpenAIMessages(messages, config.systemPrompt)
+    const explicit = this.promptCache.explicitBreakpoints
+    const breakpoints = typeof explicit === 'function'
+      ? explicit(config.model)
+      : explicit ?? config.model.startsWith('anthropic/')
+    const apiMessages = toOpenAIMessages(messages, config.systemPrompt, breakpoints)
     const body: Record<string, unknown> = {
       model: config.model,
       messages: apiMessages,
@@ -71,6 +105,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
       headers: {
         'content-type': 'application/json',
         ...(this.apiKey && { authorization: `Bearer ${this.apiKey}` }),
+        ...(this.promptCache.sessionId && { 'x-session-id': this.promptCache.sessionId.slice(0, 256) }),
         ...this.headers,
       },
       body: JSON.stringify(body),
@@ -87,6 +122,8 @@ export class OpenAICompatibleProvider implements ModelProvider {
     let stopReason: StopReason = 'end_turn'
     let inputTokens = 0
     let outputTokens = 0
+    let cacheReadTokens: number | undefined
+    let cacheCreationTokens: number | undefined
 
     for await (const chunk of parseSseChunks(res.body)) {
       const choice = chunk.choices?.[0]
@@ -138,6 +175,11 @@ export class OpenAICompatibleProvider implements ModelProvider {
       if (chunk.usage) {
         inputTokens = chunk.usage.prompt_tokens ?? 0
         outputTokens = chunk.usage.completion_tokens ?? 0
+        // prompt_tokens already INCLUDES cached and cache-write tokens on every
+        // upstream we know (OpenAI, OpenRouter, DeepSeek, Z.ai); these are subsets.
+        const details = chunk.usage.prompt_tokens_details
+        cacheReadTokens = count(details?.cached_tokens) ?? count(chunk.usage.prompt_cache_hit_tokens)
+        cacheCreationTokens = count(details?.cache_write_tokens)
       }
     }
 
@@ -157,25 +199,58 @@ export class OpenAICompatibleProvider implements ModelProvider {
         ...(accumulatedReasoning !== undefined && { reasoning: accumulatedReasoning }),
         toolCalls,
         stopReason,
-        usage: { inputTokens, outputTokens },
+        usage: {
+          inputTokens,
+          outputTokens,
+          ...(cacheReadTokens !== undefined && { cacheReadTokens }),
+          ...(cacheCreationTokens !== undefined && { cacheCreationTokens }),
+        },
       },
     }
   }
 }
 
+function count(n: unknown): number | undefined {
+  return typeof n === 'number' && Number.isFinite(n) && n >= 0 ? n : undefined
+}
+
 // ── helpers ──────────────────────────────────────────────────────────────
 
+type OpenAITextPart = { type: 'text'; text: string; cache_control?: CacheControl }
 type OpenAIUserContentPart =
-  | { type: 'text'; text: string }
+  | OpenAITextPart
   | { type: 'image_url'; image_url: { url: string } }
 
 type OpenAIMessage =
-  | { role: 'system'; content: string }
+  | { role: 'system'; content: string | OpenAITextPart[] }
   | { role: 'user'; content: string | OpenAIUserContentPart[] }
-  | { role: 'assistant'; content: string | null; tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }> }
-  | { role: 'tool'; content: string; tool_call_id: string }
+  | { role: 'assistant'; content: string | OpenAITextPart[] | null; tool_calls?: Array<{ id: string; type: 'function'; function: { name: string; arguments: string } }> }
+  | { role: 'tool'; content: string | OpenAITextPart[]; tool_call_id: string }
 
-function toOpenAIMessages(messages: Message[], systemPrompt?: string): OpenAIMessage[] {
+// Put a cache breakpoint on the last text block of `msg` (converting a plain
+// string body to a one-block array). Returns false when the message has no
+// text to carry one (e.g. an image-only user turn, an assistant with only tool calls).
+function markBreakpoint(msg: OpenAIMessage): boolean {
+  const body = msg.content
+  if (typeof body === 'string') {
+    if (!body) return false // empty text blocks cannot be cached
+    msg.content = [{ type: 'text', text: body, cache_control: EPHEMERAL }]
+    return true
+  }
+  if (Array.isArray(body)) {
+    const parts: OpenAIUserContentPart[] = body
+    for (let i = parts.length - 1; i >= 0; i--) {
+      const part = parts[i]
+      if (part && part.type === 'text' && part.text) {
+        parts[i] = { ...part, cache_control: EPHEMERAL }
+        return true
+      }
+    }
+  }
+  return false
+}
+
+function toOpenAIMessages(messages: Message[], systemPrompt?: string, breakpoints = false): OpenAIMessage[] {
   const systemParts: string[] = []
   if (systemPrompt) systemParts.push(systemPrompt)
   for (const m of messages) {
@@ -183,10 +258,19 @@ function toOpenAIMessages(messages: Message[], systemPrompt?: string): OpenAIMes
   }
 
   const out: OpenAIMessage[] = []
-  if (systemParts.length > 0) out.push({ role: 'system', content: systemParts.join('\n\n') })
+  if (systemParts.length > 0) {
+    const system: OpenAIMessage = { role: 'system', content: systemParts.join('\n\n') }
+    // Anthropic's cache hierarchy is tools → system → messages, so a breakpoint
+    // here caches the tool definitions as well.
+    if (breakpoints) markBreakpoint(system)
+    out.push(system)
+  }
 
+  // Index in `out` of the last message that is not send-time-only (volatile).
+  let lastStable = -1
   for (const m of messages) {
     if (m.role === 'system') continue
+    if (!(m.role === 'user' && m.volatile)) lastStable = out.length
     if (m.role === 'user') {
       if (m.content && m.content.length > 0) {
         out.push({ role: 'user', content: m.content.map(userPartToOpenAIContent) })
@@ -211,6 +295,8 @@ function toOpenAIMessages(messages: Message[], systemPrompt?: string): OpenAIMes
       out.push({ role: 'tool', content, tool_call_id: m.toolCallId })
     }
   }
+  const stable = out[lastStable]
+  if (breakpoints && stable) markBreakpoint(stable)
   return out
 }
 
@@ -270,7 +356,13 @@ type StreamChunk = {
     }
     finish_reason?: string | null
   }>
-  usage?: { prompt_tokens?: number; completion_tokens?: number }
+  usage?: {
+    prompt_tokens?: number
+    completion_tokens?: number
+    prompt_tokens_details?: { cached_tokens?: number; cache_write_tokens?: number }
+    // DeepSeek's own API (not OpenRouter's normalised object).
+    prompt_cache_hit_tokens?: number
+  }
 }
 
 async function* parseSseChunks(body: ReadableStream<Uint8Array>): AsyncIterable<StreamChunk> {

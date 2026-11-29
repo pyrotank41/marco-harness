@@ -22,7 +22,7 @@ export interface AnthropicMessagesClient {
         model: string
         max_tokens: number
         temperature?: number
-        system?: string
+        system?: string | AnthropicSystemBlock[]
         messages: Array<{
           role: 'user' | 'assistant'
           content: unknown
@@ -34,10 +34,26 @@ export interface AnthropicMessagesClient {
   }
 }
 
+export type AnthropicSystemBlock = {
+  type: 'text'
+  text: string
+  cache_control?: { type: 'ephemeral' }
+}
+
 export type AnthropicProviderOptions = {
   apiKey?: string
   client?: AnthropicMessagesClient
+  // Place prompt-cache breakpoints (default true): one at the end of the system
+  // prompt (Anthropic's cache covers tools → system → messages, so this caches
+  // the tool definitions too) and one on the last non-volatile message, so a
+  // multi-round tool loop re-reads its growing history instead of re-billing it.
+  // Prompts under the model's minimum cacheable length are processed uncached
+  // with no error. Set false to send no cache_control at all.
+  // https://platform.claude.com/docs/en/build-with-claude/prompt-caching
+  promptCache?: boolean
 }
+
+const EPHEMERAL = { type: 'ephemeral' as const }
 
 type ToolCallBuilder = {
   id: string
@@ -47,8 +63,10 @@ type ToolCallBuilder = {
 
 export class AnthropicProvider implements ModelProvider {
   private readonly client: AnthropicMessagesClient
+  private readonly promptCache: boolean
 
   constructor(opts: AnthropicProviderOptions = {}) {
+    this.promptCache = opts.promptCache ?? true
     if (opts.client) {
       this.client = opts.client
     } else {
@@ -62,7 +80,7 @@ export class AnthropicProvider implements ModelProvider {
     config: ModelConfig,
     options?: StreamOptions,
   ): AsyncIterable<ChunkEvent> {
-    const { system, apiMessages } = toAnthropicMessages(messages, config.systemPrompt)
+    const { system, apiMessages } = toAnthropicMessages(messages, config.systemPrompt, this.promptCache)
 
     // Forward the signal to the Anthropic SDK so the underlying HTTP
     // request is aborted mid-stream when the caller cancels.
@@ -88,6 +106,8 @@ export class AnthropicProvider implements ModelProvider {
     let stopReason = 'end_turn'
     let inputTokens = 0
     let outputTokens = 0
+    let cacheReadTokens: number | undefined
+    let cacheCreationTokens: number | undefined
 
     for await (const rawEvent of sdkStream) {
       const event = rawEvent as Record<string, unknown>
@@ -95,9 +115,21 @@ export class AnthropicProvider implements ModelProvider {
       switch (event.type) {
         case 'message_start': {
           const msg = event.message as {
-            usage?: { input_tokens?: number; output_tokens?: number }
+            usage?: {
+              input_tokens?: number
+              output_tokens?: number
+              cache_read_input_tokens?: number | null
+              cache_creation_input_tokens?: number | null
+            }
           } | undefined
+          // Anthropic's input_tokens counts ONLY the tokens after the last cache
+          // breakpoint; the cached parts arrive separately. Add them back so
+          // `inputTokens` is the whole prompt, matching every other provider.
           if (msg?.usage?.input_tokens !== undefined) inputTokens = msg.usage.input_tokens
+          const read = msg?.usage?.cache_read_input_tokens
+          const created = msg?.usage?.cache_creation_input_tokens
+          if (typeof read === 'number') { cacheReadTokens = read; inputTokens += read }
+          if (typeof created === 'number') { cacheCreationTokens = created; inputTokens += created }
           if (msg?.usage?.output_tokens !== undefined) outputTokens = msg.usage.output_tokens
           break
         }
@@ -172,7 +204,12 @@ export class AnthropicProvider implements ModelProvider {
               text: accumulatedText,
               toolCalls: accumulatedToolCalls,
               stopReason: mapStopReason(stopReason),
-              usage: { inputTokens, outputTokens },
+              usage: {
+                inputTokens,
+                outputTokens,
+                ...(cacheReadTokens !== undefined && { cacheReadTokens }),
+                ...(cacheCreationTokens !== undefined && { cacheCreationTokens }),
+              },
             },
           }
           break
@@ -187,13 +224,17 @@ export class AnthropicProvider implements ModelProvider {
 function toAnthropicMessages(
   messages: Message[],
   fallbackSystem?: string,
-): { system?: string; apiMessages: Array<{ role: 'user' | 'assistant'; content: unknown }> } {
+  promptCache = false,
+): { system?: string | AnthropicSystemBlock[]; apiMessages: Array<{ role: 'user' | 'assistant'; content: unknown }> } {
   const systemParts: string[] = []
   if (fallbackSystem) systemParts.push(fallbackSystem)
 
   const apiMessages: Array<{ role: 'user' | 'assistant'; content: unknown }> = []
+  // Index in apiMessages of the last message that is not send-time-only (volatile).
+  let lastStable = -1
 
   for (const m of messages) {
+    if (m.role !== 'system' && !(m.role === 'user' && m.volatile)) lastStable = apiMessages.length
     if (m.role === 'system') {
       systemParts.push(m.text)
     } else if (m.role === 'user') {
@@ -227,10 +268,30 @@ function toAnthropicMessages(
     }
   }
 
+  const systemText = systemParts.length ? systemParts.join('\n\n') : undefined
+  if (!promptCache) return { system: systemText, apiMessages }
+
+  const stable = apiMessages[lastStable]
+  if (stable) markMessageBreakpoint(stable)
   return {
-    system: systemParts.length ? systemParts.join('\n\n') : undefined,
+    system: systemText ? [{ type: 'text', text: systemText, cache_control: EPHEMERAL }] : undefined,
     apiMessages,
   }
+}
+
+// Put a breakpoint on the last block of a message (a string body becomes one
+// text block). Empty text blocks cannot carry cache_control, so those are skipped.
+function markMessageBreakpoint(msg: { role: 'user' | 'assistant'; content: unknown }): void {
+  if (typeof msg.content === 'string') {
+    if (msg.content) msg.content = [{ type: 'text', text: msg.content, cache_control: EPHEMERAL }]
+    return
+  }
+  if (!Array.isArray(msg.content)) return
+  const blocks = msg.content as Array<Record<string, unknown>>
+  const last = blocks[blocks.length - 1]
+  if (!last) return
+  if (last.type === 'text' && !last.text) return
+  blocks[blocks.length - 1] = { ...last, cache_control: EPHEMERAL }
 }
 
 function userPartToAnthropicBlock(part: UserMessageContentPart): Record<string, unknown> {

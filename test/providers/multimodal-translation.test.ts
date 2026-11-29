@@ -68,7 +68,7 @@ function userWith(content: UserMessageContentPart[]): UserMessage {
 describe('AnthropicProvider — user content parts', () => {
   it('falls back to plain string content when UserMessage.content is absent', async () => {
     const cap = captureAnthropic()
-    const provider = new AnthropicProvider({ client: cap.client })
+    const provider = new AnthropicProvider({ client: cap.client, promptCache: false })
     await drain(
       provider.stream(
         [{ role: 'user', text: 'hello world' }] as Message[],
@@ -81,7 +81,7 @@ describe('AnthropicProvider — user content parts', () => {
 
   it('emits a content array with text + image (url) when content is set', async () => {
     const cap = captureAnthropic()
-    const provider = new AnthropicProvider({ client: cap.client })
+    const provider = new AnthropicProvider({ client: cap.client, promptCache: false })
     await drain(
       provider.stream(
         [
@@ -107,7 +107,7 @@ describe('AnthropicProvider — user content parts', () => {
 
   it('translates base64 images to Anthropic base64 source shape', async () => {
     const cap = captureAnthropic()
-    const provider = new AnthropicProvider({ client: cap.client })
+    const provider = new AnthropicProvider({ client: cap.client, promptCache: false })
     await drain(
       provider.stream(
         [
@@ -129,7 +129,7 @@ describe('AnthropicProvider — user content parts', () => {
 
   it('translates documents (PDFs) to Anthropic document blocks', async () => {
     const cap = captureAnthropic()
-    const provider = new AnthropicProvider({ client: cap.client })
+    const provider = new AnthropicProvider({ client: cap.client, promptCache: false })
     await drain(
       provider.stream(
         [
@@ -148,7 +148,7 @@ describe('AnthropicProvider — user content parts', () => {
 
   it('preserves all part types in declared order', async () => {
     const cap = captureAnthropic()
-    const provider = new AnthropicProvider({ client: cap.client })
+    const provider = new AnthropicProvider({ client: cap.client, promptCache: false })
     await drain(
       provider.stream(
         [
@@ -169,7 +169,7 @@ describe('AnthropicProvider — user content parts', () => {
 
   it('does NOT emit a content array when content is set to empty (falls back to text)', async () => {
     const cap = captureAnthropic()
-    const provider = new AnthropicProvider({ client: cap.client })
+    const provider = new AnthropicProvider({ client: cap.client, promptCache: false })
     await drain(
       provider.stream(
         [{ role: 'user', text: 'hello', content: [] } as UserMessage],
