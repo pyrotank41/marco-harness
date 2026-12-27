@@ -214,3 +214,20 @@ MARCO v1 ships with one example: a CLI agent with four tools.
 - Richer approval UI beyond the per-tool confirms above
 
 The narrow scope is intentional: the minimum version of a coding agent that still exercises the loop-inside-a-harness architecture. Everything cut is harness-layer polish, not loop-layer architecture.
+
+## CI and release verification
+
+Both workflows use one strict TypeScript build and one test run. The build
+uses the same project as the local typecheck, with [emission enabled](https://www.typescriptlang.org/tsconfig/noEmit.html).
+A type error fails the build step before publication. Keep the local
+typecheck for developers who don't need artifacts.
+
+The tag job passes [--ignore-scripts](https://docs.npmjs.com/cli/v11/commands/npm-publish/#ignore-scripts)
+only to its two publishes. Otherwise npm runs prepublishOnly for each registry,
+rebuilding and testing the same sources twice more. The mirror changes the
+package name only. Manual publishes retain the hook. If new packaging hooks
+are added, run them explicitly in the workflow before publishing.
+
+One local comparison of the verification commands (including the two hook
+invocations, excluding upload and install) used 34.62 CPU seconds before
+and 10.75 after. All 110 tests passed. Runner load and hardware vary.

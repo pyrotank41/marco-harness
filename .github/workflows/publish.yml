@@ -26,7 +26,6 @@ jobs:
           cache: npm
           registry-url: 'https://registry.npmjs.org'
       - run: npm ci
-      - run: npm run typecheck
       - run: npm run build
       - run: npm test
       - name: Verify tag matches package.json version
@@ -41,7 +40,7 @@ jobs:
       # Primary registry: npmjs.com (canonical, what `npm install marco-harness`
       # resolves to). Provenance signs the build via OIDC.
       - name: Publish to npmjs.com
-        run: npm publish --provenance --access public
+        run: npm publish --ignore-scripts --provenance --access public
 
       # Mirror: GitHub Packages. Same source, different name (GH Packages
       # requires scoped names matching the owner). Shows up under the repo's
@@ -63,7 +62,7 @@ jobs:
           # ignored and the publish failed with ENEEDAUTH. The file holds only
           # the ${NODE_AUTH_TOKEN} reference; npm expands it from the env.
           printf '//npm.pkg.github.com/:_authToken=${NODE_AUTH_TOKEN}\n' > "$RUNNER_TEMP/gpr.npmrc"
-          npm publish --userconfig "$RUNNER_TEMP/gpr.npmrc" --registry=https://npm.pkg.github.com --access public
+          npm publish --ignore-scripts --userconfig "$RUNNER_TEMP/gpr.npmrc" --registry=https://npm.pkg.github.com --access public
 
       # Auto-generate a GitHub Release for this tag so the repo's
       # /releases page reflects the publish history.
