@@ -119,6 +119,7 @@ export class OpenAICompatibleProvider implements ModelProvider {
     let accumulatedReasoning: string | undefined
     const toolCallBuilders = new Map<number, { id: string; name: string; argParts: string[] }>()
     const emittedStartIds = new Set<number>()
+    const emittedEndIds = new Set<number>()
     let stopReason: StopReason = 'end_turn'
     let inputTokens = 0
     let outputTokens = 0
@@ -168,7 +169,10 @@ export class OpenAICompatibleProvider implements ModelProvider {
         stopReason = mapStopReason(choice.finish_reason)
         for (const idx of emittedStartIds) {
           const b = toolCallBuilders.get(idx)
-          if (b) yield { type: 'tool_call_end', id: b.id }
+          if (b && !emittedEndIds.has(idx)) {
+            emittedEndIds.add(idx)
+            yield { type: 'tool_call_end', id: b.id }
+          }
         }
       }
 
