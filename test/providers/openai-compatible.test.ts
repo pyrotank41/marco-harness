@@ -86,6 +86,24 @@ describe('OpenAICompatibleProvider', () => {
     expect(end.message.toolCalls[0]).toEqual({ id: 'call_1', name: 'search', input: { q: 'hi' } })
   })
 
+  it('emits tool_call_end once per call when finish_reason repeats', async () => {
+    const tc = (index: number, id: string) => ({ index, id, type: 'function', function: { name: 'search', arguments: '{}' } })
+    const provider = new OpenAICompatibleProvider({
+      apiKey: 'test',
+      fetch: fakeFetch([
+        frame({ choices: [{ delta: { tool_calls: [tc(0, 'a'), tc(1, 'b')] } }] }),
+        frame({ choices: [{ delta: {}, finish_reason: 'tool_calls' }] }),
+        frame({ choices: [{ delta: {}, finish_reason: 'tool_calls' }], usage: { prompt_tokens: 8, completion_tokens: 3 } }),
+        'data: [DONE]\n\n',
+      ]),
+    })
+    const events = await collect(provider.stream([{ role: 'user', text: 'go' }], [], baseConfig))
+    expect(events.flatMap((e) => (e.type === 'tool_call_end' ? [e.id] : []))).toEqual(['a', 'b'])
+    const end = events.find((e) => e.type === 'message_end')!
+    if (end.type !== 'message_end') throw new Error('expected message_end')
+    expect(end.message.toolCalls).toHaveLength(2)
+  })
+
   it('uses Bearer auth header when apiKey is set', async () => {
     let seenAuth: string | null = null
     const fetch = (async (_url: unknown, init?: RequestInit) => {
